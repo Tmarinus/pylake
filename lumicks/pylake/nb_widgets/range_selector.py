@@ -160,10 +160,11 @@ class SliceRangeSelectorWidget(BaseRangeSelectorWidget):
         Arguments forwarded to :meth:`~lumicks.pylake.channel.Slice.plot()`.
     """
 
-    def __init__(self, channel_slice, axes=None, show=True, **kwargs):
+    def __init__(self, channel_slice, axes=None, show=True, downsample=None, **kwargs):
         self.kwargs = kwargs
         self.slice = channel_slice
         self.time = self.slice.timestamps
+        self.downsample = downsample
         super().__init__(axes, show, self.to_seconds)
 
     @property
@@ -178,7 +179,7 @@ class SliceRangeSelectorWidget(BaseRangeSelectorWidget):
         super().handle_button_event(event)
 
     def _plot_data(self):
-        self.slice.plot(**self.kwargs)
+        self.slice.plot(downsample=self.downsample, **self.kwargs)
 
     @property
     def slices(self):

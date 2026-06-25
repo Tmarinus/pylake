@@ -131,6 +131,12 @@ class KymoWidget:
         self.tracks = self._track()
         self._update_tracks()
 
+    def _remove_all_tracks(self):
+        """Remove all tracks from the kymograph."""
+        self.tracks = KymoTrackGroup([])
+        self._update_tracks()
+        self._set_label("status", "Removed all tracks")
+
     def _track(self, rect=None):
         return self._algorithm(
             self._kymo,
@@ -427,7 +433,10 @@ class KymoWidget:
     def _set_label(self, key, message):
         if self._labels:
             message = message if key != "warning" else f"<font color='red'>{message}"
-            self._labels[key].value = message
+            if hasattr(self._labels[key], "value"):
+                self._labels[key].value = message
+            elif hasattr(self._labels[key], "setText"):
+                self._labels[key].setText(message)
 
     def _create_widgets(self):
         """Create widgets for setting kymotracking settings"""
@@ -465,6 +474,12 @@ class KymoWidget:
             description="Track All", tooltip="Track the entire kymograph with current parameters."
         )
         all_button.on_click(lambda button: self._track_all())
+
+        remove_all_button = ipywidgets.Button(
+                description="Remove All Tracks",
+                tooltip="Remove all currently detected or loaded tracks.",
+            )
+        remove_all_button.on_click(lambda button: self._remove_all_tracks())
 
         def undo(button):
             self._tracks_history.undo()
@@ -520,6 +535,7 @@ class KymoWidget:
                         fn_widget,
                         ipywidgets.HBox([undo_button, redo_button]),
                         ipywidgets.HBox([load_button, save_button]),
+                        remove_all_button,
                         self._mode,
                         self._labels["status"],
                         self._labels["warning"],
@@ -535,6 +551,437 @@ class KymoWidget:
             # Without this, the figure doesn't show up on non ipympl backends
             with output:
                 display(self._fig)
+
+# ... existing code ...
+# ... existing code ...
+
+    def _create_widgets_qt5(self):
+        """Create a Qt5 popout window with the kymograph figure and controls."""
+        import sys
+        import matplotlib.pyplot as plt
+
+        try:
+            from qtpy import QtWidgets, QtCore
+        except ImportError:
+            try:
+                from PyQt5 import QtWidgets, QtCore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Qt5 popout widgets require either `qtpy` or `PyQt5` to be installed."
+                ) from exc
+
+        app = QtWidgets.QApplication.instance()
+        if app is None:
+            app = QtWidgets.QApplication(sys.argv)
+
+        self._fig = plt.figure()
+        self._axes = self._fig.add_subplot(111)
+
+        canvas = self._fig.canvas
+        window = canvas.manager.window
+        window.setWindowTitle("Kymotracking Widget")
+
+        controls_widget = QtWidgets.QWidget()
+        controls_layout = QtWidgets.QVBoxLayout(controls_widget)
+
+        dock = QtWidgets.QDockWidget("Controls", window)
+        dock.setWidget(controls_widget)
+        dock.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetMovable
+            | QtWidgets.QDockWidget.DockWidgetFloatable
+        )
+        window.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
+
+        self._labels["status"] = QtWidgets.QLabel("")
+        self._labels["warning"] = QtWidgets.QLabel("")
+        self._labels["warning"].setStyleSheet("color: red;")
+
+        all_button = QtWidgets.QPushButton("Track All")
+        all_button.setToolTip("Track the entire kymograph with current parameters.")
+        all_button.clicked.connect(self._track_all)
+
+        remove_all_button = QtWidgets.QPushButton("Remove All Tracks")
+        remove_all_button.setToolTip("Remove all currently detected or loaded tracks.")
+        remove_all_button.clicked.connect(self._remove_all_tracks)
+
+        controls_layout.addWidget(all_button)
+        controls_layout.addWidget(remove_all_button)
+
+        slider_widgets = {}
+
+        for name, parameter in self._algorithm_parameters.items():
+            if not parameter.ui_visible:
+                continue
+
+            group = QtWidgets.QGroupBox(name)
+            group_layout = QtWidgets.QVBoxLayout(group)
+
+            value_label = QtWidgets.QLabel(str(parameter.value))
+
+            slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            slider.setToolTip(
+                f"{parameter.abridged_name}\n{parameter.extended_description}"
+            )
+
+            steps = 1000 if parameter.type == "float" else int(
+                parameter.upper_bound - parameter.lower_bound
+            )
+            slider.setMinimum(0)
+            slider.setMaximum(max(1, steps))
+
+            def parameter_to_slider_value(value, parameter=parameter, steps=steps):
+                fraction = (value - parameter.lower_bound) / (
+                    parameter.upper_bound - parameter.lower_bound
+                )
+                return int(round(fraction * steps))
+
+            def slider_to_parameter_value(slider_value, parameter=parameter, steps=steps):
+                fraction = slider_value / steps
+                value = parameter.lower_bound + fraction * (
+                    parameter.upper_bound - parameter.lower_bound
+                )
+                return int(round(value)) if parameter.type == "int" else value
+
+            slider.setValue(parameter_to_slider_value(parameter.value))
+
+            def update_parameter(
+                slider_value,
+                name=name,
+                parameter=parameter,
+                value_label=value_label,
+            ):
+                value = slider_to_parameter_value(slider_value, parameter)
+                self._algorithm_parameters[name].value = value
+                value_label.setText(f"{value:.6g}" if parameter.type == "float" else str(value))
+
+                if name == "pixel_threshold":
+                    image = self._kymo.get_image(self._channel)
+                    min_threshold = np.percentile(image, 80)
+                    self._set_label(
+                        "warning",
+                        (
+                            ""
+                            if value > min_threshold
+                            else f"Tracking with threshold of {value} may be slow."
+                        ),
+                    )
+
+            slider.valueChanged.connect(update_parameter)
+
+            group_layout.addWidget(value_label)
+            group_layout.addWidget(slider)
+
+            controls_layout.addWidget(group)
+            slider_widgets[name] = slider
+
+        refine_button = QtWidgets.QPushButton("Refine Tracks")
+        refine_button.clicked.connect(self._refine)
+
+        show_tracks_toggle = QtWidgets.QPushButton("Show Tracks")
+        show_tracks_toggle.setCheckable(True)
+        show_tracks_toggle.setChecked(self._show_tracks)
+        show_tracks_toggle.setToolTip("Show Tracks\n\nDisabling this will hide all tracks")
+
+        def set_show_tracks(checked):
+            self._show_tracks = checked
+            if self._fig:
+                self._update_tracks()
+
+        show_tracks_toggle.toggled.connect(set_show_tracks)
+
+        refine_show_layout = QtWidgets.QHBoxLayout()
+        refine_show_layout.addWidget(refine_button)
+        refine_show_layout.addWidget(show_tracks_toggle)
+        controls_layout.addLayout(refine_show_layout)
+
+        fn_widget = QtWidgets.QLineEdit(self._output_filename)
+        fn_widget.setPlaceholderText("Output filename")
+        fn_widget.textChanged.connect(lambda value: setattr(self, "_output_filename", value))
+
+        controls_layout.addWidget(QtWidgets.QLabel("File"))
+        controls_layout.addWidget(fn_widget)
+
+        undo_button = QtWidgets.QPushButton("Undo")
+        redo_button = QtWidgets.QPushButton("Redo")
+
+        def undo():
+            self._tracks_history.undo()
+            self._update_tracks()
+
+        def redo():
+            self._tracks_history.redo()
+            self._update_tracks()
+
+        undo_button.clicked.connect(undo)
+        redo_button.clicked.connect(redo)
+
+        undo_redo_layout = QtWidgets.QHBoxLayout()
+        undo_redo_layout.addWidget(undo_button)
+        undo_redo_layout.addWidget(redo_button)
+        controls_layout.addLayout(undo_redo_layout)
+
+        load_button = QtWidgets.QPushButton("Load")
+        save_button = QtWidgets.QPushButton("Save")
+
+        load_button.clicked.connect(self._load_from_ui)
+        save_button.clicked.connect(self._save_from_ui)
+
+        load_save_layout = QtWidgets.QHBoxLayout()
+        load_save_layout.addWidget(load_button)
+        load_save_layout.addWidget(save_button)
+        controls_layout.addLayout(load_save_layout)
+
+        self._mode = QtWidgets.QButtonGroup(window)
+        mode_group = QtWidgets.QGroupBox("Mode")
+        mode_layout = QtWidgets.QVBoxLayout(mode_group)
+
+        for mode in ["Track", "Remove Tracks", "Connect Tracks", "Split Tracks"]:
+            button = QtWidgets.QRadioButton(mode)
+            mode_layout.addWidget(button)
+            self._mode.addButton(button)
+
+            if mode == "Track":
+                button.setChecked(True)
+
+        def select_mode(button):
+            self._select_state({"value": "mode", "old": "", "new": button.text()})
+
+        self._mode.buttonClicked.connect(select_mode)
+
+        controls_layout.addWidget(mode_group)
+        controls_layout.addWidget(self._labels["status"])
+        controls_layout.addWidget(self._labels["warning"])
+        controls_layout.addStretch()
+
+        self._qt_app = app
+        self._qt_window = window
+        self._qt_controls_dock = dock
+        self._qt_slider_widgets = slider_widgets
+
+        window.resize(1400, 800)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        canvas.draw_idle()
+
+#
+# # ... existing code ...
+#     def _create_widgets_qt5(self):
+#         """Create a Qt5 popout window with the kymograph figure and controls."""
+#         import sys
+#         import matplotlib.pyplot as plt
+#         from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+#         from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+#
+#         try:
+#             from qtpy import QtWidgets, QtCore
+#         except ImportError:
+#             try:
+#                 from PyQt5 import QtWidgets, QtCore
+#             except ImportError as exc:
+#                 raise RuntimeError(
+#                     "Qt5 popout widgets require either `qtpy` or `PyQt5` to be installed."
+#                 ) from exc
+#
+#         app = QtWidgets.QApplication.instance()
+#         if app is None:
+#             app = QtWidgets.QApplication(sys.argv)
+#
+#         self._labels["status"] = QtWidgets.QLabel("")
+#         self._labels["warning"] = QtWidgets.QLabel("")
+#         self._labels["warning"].setStyleSheet("color: red;")
+#
+#         self._fig = plt.figure()
+#         self._axes = self._fig.add_subplot(111)
+#
+#         canvas = FigureCanvas(self._fig)
+#         toolbar = NavigationToolbar(canvas, None)
+#
+#         window = QtWidgets.QMainWindow()
+#         window.setWindowTitle("Kymotracking Widget")
+#
+#         central_widget = QtWidgets.QWidget()
+#         window.setCentralWidget(central_widget)
+#
+#         main_layout = QtWidgets.QHBoxLayout(central_widget)
+#
+#         figure_layout = QtWidgets.QVBoxLayout()
+#         figure_layout.addWidget(toolbar)
+#         figure_layout.addWidget(canvas)
+#
+#         controls_layout = QtWidgets.QVBoxLayout()
+#
+#         all_button = QtWidgets.QPushButton("Track All")
+#         all_button.setToolTip("Track the entire kymograph with current parameters.")
+#         all_button.clicked.connect(self._track_all)
+#
+#         controls_layout.addWidget(all_button)
+#
+#         slider_widgets = {}
+#
+#         for name, parameter in self._algorithm_parameters.items():
+#             if not parameter.ui_visible:
+#                 continue
+#
+#             group = QtWidgets.QGroupBox(name)
+#             group_layout = QtWidgets.QVBoxLayout(group)
+#
+#             value_label = QtWidgets.QLabel(str(parameter.value))
+#
+#             slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+#             slider.setToolTip(
+#                 f"{parameter.abridged_name}\n{parameter.extended_description}"
+#             )
+#
+#             steps = 1000 if parameter.type == "float" else int(parameter.upper_bound - parameter.lower_bound)
+#             slider.setMinimum(0)
+#             slider.setMaximum(max(1, steps))
+#
+#             def parameter_to_slider_value(value, parameter=parameter, steps=steps):
+#                 fraction = (value - parameter.lower_bound) / (
+#                     parameter.upper_bound - parameter.lower_bound
+#                 )
+#                 return int(round(fraction * steps))
+#
+#             def slider_to_parameter_value(slider_value, parameter=parameter, steps=steps):
+#                 fraction = slider_value / steps
+#                 value = parameter.lower_bound + fraction * (
+#                     parameter.upper_bound - parameter.lower_bound
+#                 )
+#                 return int(round(value)) if parameter.type == "int" else value
+#
+#             slider.setValue(parameter_to_slider_value(parameter.value))
+#
+#             def update_parameter(
+#                 slider_value,
+#                 name=name,
+#                 parameter=parameter,
+#                 value_label=value_label,
+#             ):
+#                 value = slider_to_parameter_value(slider_value, parameter)
+#                 self._algorithm_parameters[name].value = value
+#                 value_label.setText(f"{value:.6g}" if parameter.type == "float" else str(value))
+#
+#                 if name == "pixel_threshold":
+#                     image = self._kymo.get_image(self._channel)
+#                     min_threshold = np.percentile(image, 80)
+#                     self._set_label(
+#                         "warning",
+#                         (
+#                             ""
+#                             if value > min_threshold
+#                             else f"Tracking with threshold of {value} may be slow."
+#                         ),
+#                     )
+#
+#             slider.valueChanged.connect(update_parameter)
+#
+#             group_layout.addWidget(value_label)
+#             group_layout.addWidget(slider)
+#
+#             controls_layout.addWidget(group)
+#             slider_widgets[name] = slider
+#
+#         refine_button = QtWidgets.QPushButton("Refine Tracks")
+#         refine_button.clicked.connect(self._refine)
+#
+#         show_tracks_toggle = QtWidgets.QPushButton("Show Tracks")
+#         show_tracks_toggle.setCheckable(True)
+#         show_tracks_toggle.setChecked(self._show_tracks)
+#         show_tracks_toggle.setToolTip("Show Tracks\n\nDisabling this will hide all tracks")
+#
+#         def set_show_tracks(checked):
+#             self._show_tracks = checked
+#             if self._fig:
+#                 self._update_tracks()
+#
+#         show_tracks_toggle.toggled.connect(set_show_tracks)
+#
+#         refine_show_layout = QtWidgets.QHBoxLayout()
+#         refine_show_layout.addWidget(refine_button)
+#         refine_show_layout.addWidget(show_tracks_toggle)
+#         controls_layout.addLayout(refine_show_layout)
+#
+#         fn_widget = QtWidgets.QLineEdit(self._output_filename)
+#         fn_widget.setPlaceholderText("Output filename")
+#
+#         def set_fn(value):
+#             self._output_filename = value
+#
+#         fn_widget.textChanged.connect(set_fn)
+#
+#         controls_layout.addWidget(QtWidgets.QLabel("File"))
+#         controls_layout.addWidget(fn_widget)
+#
+#         undo_button = QtWidgets.QPushButton("Undo")
+#         redo_button = QtWidgets.QPushButton("Redo")
+#
+#         def undo():
+#             self._tracks_history.undo()
+#             self._update_tracks()
+#
+#         def redo():
+#             self._tracks_history.redo()
+#             self._update_tracks()
+#
+#         undo_button.clicked.connect(undo)
+#         redo_button.clicked.connect(redo)
+#
+#         undo_redo_layout = QtWidgets.QHBoxLayout()
+#         undo_redo_layout.addWidget(undo_button)
+#         undo_redo_layout.addWidget(redo_button)
+#         controls_layout.addLayout(undo_redo_layout)
+#
+#         load_button = QtWidgets.QPushButton("Load")
+#         save_button = QtWidgets.QPushButton("Save")
+#
+#         load_button.clicked.connect(self._load_from_ui)
+#         save_button.clicked.connect(self._save_from_ui)
+#
+#         load_save_layout = QtWidgets.QHBoxLayout()
+#         load_save_layout.addWidget(load_button)
+#         load_save_layout.addWidget(save_button)
+#         controls_layout.addLayout(load_save_layout)
+#
+#         remove_all_button = QtWidgets.QPushButton("Remove All Tracks")
+#         remove_all_button.setToolTip("Remove all currently detected or loaded tracks.")
+#         remove_all_button.clicked.connect(self._remove_all_tracks)
+#         controls_layout.addWidget(remove_all_button)
+#
+#         self._mode = QtWidgets.QButtonGroup(window)
+#         mode_group = QtWidgets.QGroupBox("Mode")
+#         mode_layout = QtWidgets.QVBoxLayout(mode_group)
+#
+#         for mode in ["Track", "Remove Tracks", "Connect Tracks", "Split Tracks"]:
+#             button = QtWidgets.QRadioButton(mode)
+#             mode_layout.addWidget(button)
+#             self._mode.addButton(button)
+#
+#             if mode == "Track":
+#                 button.setChecked(True)
+#
+#         def select_mode(button):
+#             self._select_state({"value": "mode", "old": "", "new": button.text()})
+#
+#         self._mode.buttonClicked.connect(select_mode)
+#
+#         controls_layout.addWidget(mode_group)
+#         controls_layout.addWidget(self._labels["status"])
+#         controls_layout.addWidget(self._labels["warning"])
+#         controls_layout.addStretch()
+#
+#         main_layout.addLayout(figure_layout, stretch=3)
+#         main_layout.addLayout(controls_layout, stretch=1)
+#
+#         self._qt_app = app
+#         self._qt_window = window
+#         self._qt_canvas = canvas
+#         self._qt_toolbar = toolbar
+#         self._qt_slider_widgets = slider_widgets
+#
+#         window.resize(1400, 800)
+#         window.show()
+#         canvas.draw_idle()
 
     def _select_state(self, value):
         """Select a different state to operate the widget in. Note that the input argument is value
@@ -558,15 +1005,20 @@ class KymoWidget:
             self._set_label("status", "Click track with right mouse button to split a track")
             self._track_splitter.set_active(True)
 
-    def _show(self, use_widgets, **kwargs):
+    def _show(self, use_widgets, use_qt5=False, **kwargs):
         import matplotlib.pyplot as plt
         from matplotlib.widgets import RectangleSelector
 
         if self._fig:
             plt.close(self._fig)
             self._plotted_tracks = []
+        if "qt5" in plt.get_backend().lower():
+            use_qt5 = True
+            print("Forcing Qt5 popout widgets (qt5 backend is set)")
 
-        if use_widgets:
+        if use_qt5:
+            self._create_widgets_qt5()
+        elif use_widgets:
             self._create_widgets()
         else:
             self._fig = plt.figure()

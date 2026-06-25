@@ -579,7 +579,7 @@ class Slice:
         new_slice = self._with_data_source(TimeSeries(downsampled, timestamps))
         return new_slice, other_slice[new_slice._src.start : new_slice._src.stop]
 
-    def plot(self, start=None, **kwargs):
+    def plot(self, start=None, downsample=None, **kwargs):
         """A simple line plot to visualize the data over time
 
         Parameters
@@ -592,7 +592,10 @@ class Slice:
         import matplotlib.pyplot as plt
 
         start = start if start is not None else self._src.start
-        plt.plot((self._src.timestamps - start) * 1e-9, self.data, **kwargs)
+        if downsample is None:
+            plt.plot((self._src.timestamps - start) * 1e-9, self.data, **kwargs)
+        else:
+            plt.plot((self._src.timestamps[::downsample] - start) * 1e-9, self.data[::downsample], **kwargs)
         plt.xlabel(self.labels.get("x", "Time") + " (s)")
         plt.ylabel(self.labels.get("y", "y"))
         plt.title(self.labels.get("title", "title"))
