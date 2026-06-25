@@ -27,3 +27,7 @@ If you wish to publish results produced with this package, please mention the pa
 
 You'll find a *"Cite as"* section at the bottom right of the Zenodo page. You can select a citation
 style from the dropdown menu or export the data in BibTeX and similar formats.
+
+
+#################################
+Small random edits for personal workflow improvements.
