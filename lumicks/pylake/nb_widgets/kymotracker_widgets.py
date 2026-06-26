@@ -1,5 +1,7 @@
 import inspect
+import traceback
 import warnings
+import pickle
 from copy import copy
 from typing import Optional
 from dataclasses import dataclass
@@ -7,7 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from lumicks.pylake import filter_tracks, refine_tracks_centroid
-from lumicks.pylake.kymotracker.kymotrack import KymoTrackGroup, load_tracks
+from lumicks.pylake.kymotracker.kymotrack import KymoTrack, KymoTrackGroup, load_tracks
 from lumicks.pylake.kymotracker.kymotracker import track_greedy, _to_half_kernel_size
 from lumicks.pylake.nb_widgets.detail.mouse import MouseDragCallback
 from lumicks.pylake.nb_widgets.detail.shared import check_widget_backend
@@ -84,6 +86,8 @@ class KymoWidget:
         self._output_filename = output_filename
         self._correct_origin = correct_origin
 
+        self._state_filename = f"{output_filename.split('.')[0]}.pkl"
+        
         self._area_selector = None
         self._track_connector = None
         self._track_splitter = None
@@ -135,7 +139,7 @@ class KymoWidget:
         """Remove all tracks from the kymograph."""
         self.tracks = KymoTrackGroup([])
         self._update_tracks()
-        self._set_label("status", "Removed all tracks")
+        self.log("Removed all tracks")
 
     def _track(self, rect=None):
         return self._algorithm(
@@ -218,7 +222,7 @@ class KymoWidget:
                         count, verb = (
                             ("One track", "was") if delta_count == 0 else ("Two tracks", "were")
                         )
-                        self._set_label(
+                        self.log(
                             "warning",
                             f"{count} {verb} below the minimum length threshold and {verb} "
                             f"filtered. Decrease the minimum length if this was not intended.",
@@ -318,9 +322,9 @@ class KymoWidget:
                     self._algorithm_parameters["track_width"].value, self._kymo.pixelsize[0]
                 ),
             )
-            self._set_label("status", f"Saved {self._output_filename}")
+            self.log("status", f"Saved {self._output_filename}")
         except (RuntimeError, IOError) as exception:
-            self._set_label("status", str(exception))
+            self.log("status", str(exception))
 
     def save_tracks(self, filename, delimiter=";", sampling_width=None):
         """Export KymoTrackGroup to a csv file.
@@ -351,7 +355,7 @@ class KymoWidget:
                     "To silence this warning use `correct_origin=False`."
                 )
             )
-            self._set_label(
+            self.log(
                 "warning",
                 "Sampled intensities are using the wrong pixel origin. To correct this, add extra "
                 "argument correct_origin=True when opening the widget. Run "
@@ -363,15 +367,128 @@ class KymoWidget:
 
             if caught_warnings:
                 warning_string = "\n".join(str(warning.message) for warning in caught_warnings)
-                self._set_label("warning", warning_string)
+                self.log("warning", warning_string)
 
     def _load_from_ui(self):
         try:
             self.tracks = load_tracks(self._output_filename, self._kymo, self._channel)
             self._update_tracks()
-            self._set_label("status", f"Loaded {self._output_filename}")
+            self.log("status", f"Loaded {self._output_filename}")
         except (RuntimeError, ValueError, IOError) as exception:
-            self._set_label("status", str(exception))
+            self.log("status", str(exception))
+
+    def _serialize_tracks(self):
+        """Convert tracks to plain pickleable arrays."""
+        return [
+            {
+                "time_idx": np.asarray(track.time_idx),
+                "coordinate_idx": np.asarray(track.coordinate_idx),
+                "minimum_observable_duration": track._minimum_observable_duration,
+            }
+            for track in self.tracks
+        ]
+
+    def _deserialize_tracks(self, serialized_tracks):
+        """Restore tracks serialized by :meth:`_serialize_tracks`."""
+        return KymoTrackGroup(
+            [
+                KymoTrack(
+                    track["time_idx"],
+                    track["coordinate_idx"],
+                    self._kymo,
+                    self._channel,
+                    track.get("minimum_observable_duration"),
+                )
+                for track in serialized_tracks
+            ]
+        )
+
+    def get_state(self):
+        """Return the current widget state as a dictionary."""
+        state = {
+            "tracks": self._serialize_tracks(),
+            "algorithm_parameters": {
+                name: parameter.value for name, parameter in self._algorithm_parameters.items()
+            },
+            "show_tracks": self._show_tracks,
+            "output_filename": self._output_filename,
+            "state_filename": self._state_filename,
+            "adding": self._adding,
+        }
+
+        if self._axes:
+            state["xlim"] = self._axes.get_xlim()
+            state["ylim"] = self._axes.get_ylim()
+
+        if hasattr(self, "_mode"):
+            if hasattr(self._mode, "value"):
+                state["mode"] = self._mode.value
+            elif hasattr(self._mode, "checkedButton") and self._mode.checkedButton():
+                state["mode"] = self._mode.checkedButton().text()
+        return state
+
+    def _set_mode(self, mode):
+        """Set the active widget mode and update the UI control if present."""
+        if hasattr(self, "_mode"):
+            if hasattr(self._mode, "value"):
+                self._mode.value = mode
+            elif hasattr(self._mode, "buttons"):
+                for button in self._mode.buttons():
+                    if button.text() == mode:
+                        button.setChecked(True)
+                        break
+
+    def set_state(self, state):
+        """Restore a widget state returned by :meth:`get_state`."""
+        for name, value in state.get("algorithm_parameters", {}).items():
+            if name in self._algorithm_parameters:
+                self._algorithm_parameters[name].value = value
+
+        self.tracks = self._deserialize_tracks(state.get("tracks", []))
+        self._show_tracks = state.get("show_tracks", True)
+        self._output_filename = state.get("output_filename", self._output_filename)
+        self._state_filename = state.get("state_filename", self._state_filename)
+        self._adding = state.get("adding", True)
+
+        if self._axes:
+            if "xlim" in state:
+                self._axes.set_xlim(state["xlim"])
+            if "ylim" in state:
+                self._axes.set_ylim(state["ylim"])
+
+        self._update_tracks()
+
+        if "mode" in state:
+            self._set_mode(state["mode"])
+
+    def save_state(self, filename=None):
+        """Save the current widget state to disk."""
+
+        filename = filename or self._state_filename
+        with open(filename, "wb") as state_file:
+            state = self.get_state()
+            pickle.dump(state, state_file)
+
+    def load_state(self, filename=None):
+        """Load a widget state from disk."""
+        filename = filename or self._state_filename
+        with open(filename, "rb") as state_file:
+            old_state = pickle.load(state_file)
+            self.set_state(old_state)
+
+    def _save_state_from_ui(self, *args):
+        try:
+            self.save_state()
+            self.log("status", f"Saved widget state to {self._state_filename}")
+        except (RuntimeError, OSError, pickle.PickleError) as exception:
+            self.log("status", str(exception))
+
+    def _load_state_from_ui(self, *args):
+        try:
+            self.load_state()
+            self.log("status", f"Loaded widget state from {self._state_filename}")
+        except (RuntimeError, OSError, pickle.PickleError, EOFError) as exception:
+            self.log("status", str(exception))
 
     def load_tracks(self, filename, delimiter=";"):
         """Loads tracks from a csv file into the widget
@@ -419,7 +536,7 @@ class KymoWidget:
             )
             self._update_tracks()
         else:
-            self._set_label(
+            self.log(
                 "status",
                 "You need to track this kymograph or load tracks before you can refine them",
             )
@@ -430,13 +547,48 @@ class KymoWidget:
             "kymotracker algorithm"
         )
 
-    def _set_label(self, key, message):
+    def log(self, key, message):
         if self._labels:
             message = message if key != "warning" else f"<font color='red'>{message}"
             if hasattr(self._labels[key], "value"):
                 self._labels[key].value = message
             elif hasattr(self._labels[key], "setText"):
                 self._labels[key].setText(message)
+
+    def log(self, *message):
+        """Append a message to the widget log.
+
+        Parameters
+        ----------
+        message : str
+            Message to append to the log text field.
+        """
+        message = "\n".join([str(x) for x in message])
+        # message = str(message)
+
+        if hasattr(self, "_qt_log"):
+            self._qt_log.appendPlainText(message)
+            self._qt_log.verticalScrollBar().setValue(
+                self._qt_log.verticalScrollBar().maximum()
+            )
+        else:
+            print(message)
+
+
+    def _log_exception(self, exception):
+        """Log an exception with its traceback."""
+        self.log("".join(traceback.format_exception(exception)))
+
+    def _wrap_callback(self, callback):
+        """Wrap a UI callback so exceptions are shown in the widget log."""
+        def wrapped_callback(*args, **kwargs):
+            try:
+                return callback(*args, **kwargs)
+            except Exception as exception:
+                self._log_exception(exception)
+                self.log("status", str(exception))
+
+        return wrapped_callback
 
     def _create_widgets(self):
         """Create widgets for setting kymotracking settings"""
@@ -552,9 +704,6 @@ class KymoWidget:
             with output:
                 display(self._fig)
 
-# ... existing code ...
-# ... existing code ...
-
     def _create_widgets_qt5(self):
         """Create a Qt5 popout window with the kymograph figure and controls."""
         import sys
@@ -580,6 +729,25 @@ class KymoWidget:
         canvas = self._fig.canvas
         window = canvas.manager.window
         window.setWindowTitle("Kymotracking Widget")
+
+        original_central_widget = window.centralWidget()
+        figure_log_widget = QtWidgets.QWidget()
+        figure_log_layout = QtWidgets.QVBoxLayout(figure_log_widget)
+        figure_log_layout.setContentsMargins(0, 0, 0, 0)
+        figure_log_layout.setSpacing(0)
+
+        if original_central_widget:
+            original_central_widget.setParent(figure_log_widget)
+            figure_log_layout.addWidget(original_central_widget, stretch=1)
+
+        self._qt_log = QtWidgets.QPlainTextEdit()
+        self._qt_log.setReadOnly(True)
+        self._qt_log.setMaximumBlockCount(1000)
+        self._qt_log.setMinimumHeight(180)
+        self._qt_log.setMaximumHeight(220)
+
+        figure_log_layout.addWidget(self._qt_log, stretch=0)
+        window.setCentralWidget(figure_log_widget)
 
         controls_widget = QtWidgets.QWidget()
         controls_layout = QtWidgets.QVBoxLayout(controls_widget)
@@ -657,7 +825,7 @@ class KymoWidget:
                 if name == "pixel_threshold":
                     image = self._kymo.get_image(self._channel)
                     min_threshold = np.percentile(image, 80)
-                    self._set_label(
+                    self.log(
                         "warning",
                         (
                             ""
@@ -701,6 +869,13 @@ class KymoWidget:
         controls_layout.addWidget(QtWidgets.QLabel("File"))
         controls_layout.addWidget(fn_widget)
 
+        state_fn_widget = QtWidgets.QLineEdit(self._state_filename)
+        state_fn_widget.setPlaceholderText("Widget state filename")
+        state_fn_widget.textChanged.connect(lambda value: setattr(self, "_state_filename", value))
+
+        controls_layout.addWidget(QtWidgets.QLabel("Widget state file"))
+        controls_layout.addWidget(state_fn_widget)
+
         undo_button = QtWidgets.QPushButton("Undo")
         redo_button = QtWidgets.QPushButton("Redo")
 
@@ -730,6 +905,21 @@ class KymoWidget:
         load_save_layout.addWidget(load_button)
         load_save_layout.addWidget(save_button)
         controls_layout.addLayout(load_save_layout)
+
+        load_state_button = QtWidgets.QPushButton("Load State")
+        save_state_button = QtWidgets.QPushButton("Save State")
+
+        load_state_button.setToolTip("Load the full widget state from a pickle file.")
+        save_state_button.setToolTip("Save the full widget state to a pickle file.")
+
+        load_state_button.clicked.connect(self._wrap_callback(self._load_state_from_ui))
+        save_state_button.clicked.connect(self._wrap_callback(self._save_state_from_ui))
+
+
+        load_save_state_layout = QtWidgets.QHBoxLayout()
+        load_save_state_layout.addWidget(load_state_button)
+        load_save_state_layout.addWidget(save_state_button)
+        controls_layout.addLayout(load_save_state_layout)
 
         self._mode = QtWidgets.QButtonGroup(window)
         mode_group = QtWidgets.QGroupBox("Mode")
@@ -764,225 +954,6 @@ class KymoWidget:
         window.activateWindow()
         canvas.draw_idle()
 
-#
-# # ... existing code ...
-#     def _create_widgets_qt5(self):
-#         """Create a Qt5 popout window with the kymograph figure and controls."""
-#         import sys
-#         import matplotlib.pyplot as plt
-#         from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-#         from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-#
-#         try:
-#             from qtpy import QtWidgets, QtCore
-#         except ImportError:
-#             try:
-#                 from PyQt5 import QtWidgets, QtCore
-#             except ImportError as exc:
-#                 raise RuntimeError(
-#                     "Qt5 popout widgets require either `qtpy` or `PyQt5` to be installed."
-#                 ) from exc
-#
-#         app = QtWidgets.QApplication.instance()
-#         if app is None:
-#             app = QtWidgets.QApplication(sys.argv)
-#
-#         self._labels["status"] = QtWidgets.QLabel("")
-#         self._labels["warning"] = QtWidgets.QLabel("")
-#         self._labels["warning"].setStyleSheet("color: red;")
-#
-#         self._fig = plt.figure()
-#         self._axes = self._fig.add_subplot(111)
-#
-#         canvas = FigureCanvas(self._fig)
-#         toolbar = NavigationToolbar(canvas, None)
-#
-#         window = QtWidgets.QMainWindow()
-#         window.setWindowTitle("Kymotracking Widget")
-#
-#         central_widget = QtWidgets.QWidget()
-#         window.setCentralWidget(central_widget)
-#
-#         main_layout = QtWidgets.QHBoxLayout(central_widget)
-#
-#         figure_layout = QtWidgets.QVBoxLayout()
-#         figure_layout.addWidget(toolbar)
-#         figure_layout.addWidget(canvas)
-#
-#         controls_layout = QtWidgets.QVBoxLayout()
-#
-#         all_button = QtWidgets.QPushButton("Track All")
-#         all_button.setToolTip("Track the entire kymograph with current parameters.")
-#         all_button.clicked.connect(self._track_all)
-#
-#         controls_layout.addWidget(all_button)
-#
-#         slider_widgets = {}
-#
-#         for name, parameter in self._algorithm_parameters.items():
-#             if not parameter.ui_visible:
-#                 continue
-#
-#             group = QtWidgets.QGroupBox(name)
-#             group_layout = QtWidgets.QVBoxLayout(group)
-#
-#             value_label = QtWidgets.QLabel(str(parameter.value))
-#
-#             slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-#             slider.setToolTip(
-#                 f"{parameter.abridged_name}\n{parameter.extended_description}"
-#             )
-#
-#             steps = 1000 if parameter.type == "float" else int(parameter.upper_bound - parameter.lower_bound)
-#             slider.setMinimum(0)
-#             slider.setMaximum(max(1, steps))
-#
-#             def parameter_to_slider_value(value, parameter=parameter, steps=steps):
-#                 fraction = (value - parameter.lower_bound) / (
-#                     parameter.upper_bound - parameter.lower_bound
-#                 )
-#                 return int(round(fraction * steps))
-#
-#             def slider_to_parameter_value(slider_value, parameter=parameter, steps=steps):
-#                 fraction = slider_value / steps
-#                 value = parameter.lower_bound + fraction * (
-#                     parameter.upper_bound - parameter.lower_bound
-#                 )
-#                 return int(round(value)) if parameter.type == "int" else value
-#
-#             slider.setValue(parameter_to_slider_value(parameter.value))
-#
-#             def update_parameter(
-#                 slider_value,
-#                 name=name,
-#                 parameter=parameter,
-#                 value_label=value_label,
-#             ):
-#                 value = slider_to_parameter_value(slider_value, parameter)
-#                 self._algorithm_parameters[name].value = value
-#                 value_label.setText(f"{value:.6g}" if parameter.type == "float" else str(value))
-#
-#                 if name == "pixel_threshold":
-#                     image = self._kymo.get_image(self._channel)
-#                     min_threshold = np.percentile(image, 80)
-#                     self._set_label(
-#                         "warning",
-#                         (
-#                             ""
-#                             if value > min_threshold
-#                             else f"Tracking with threshold of {value} may be slow."
-#                         ),
-#                     )
-#
-#             slider.valueChanged.connect(update_parameter)
-#
-#             group_layout.addWidget(value_label)
-#             group_layout.addWidget(slider)
-#
-#             controls_layout.addWidget(group)
-#             slider_widgets[name] = slider
-#
-#         refine_button = QtWidgets.QPushButton("Refine Tracks")
-#         refine_button.clicked.connect(self._refine)
-#
-#         show_tracks_toggle = QtWidgets.QPushButton("Show Tracks")
-#         show_tracks_toggle.setCheckable(True)
-#         show_tracks_toggle.setChecked(self._show_tracks)
-#         show_tracks_toggle.setToolTip("Show Tracks\n\nDisabling this will hide all tracks")
-#
-#         def set_show_tracks(checked):
-#             self._show_tracks = checked
-#             if self._fig:
-#                 self._update_tracks()
-#
-#         show_tracks_toggle.toggled.connect(set_show_tracks)
-#
-#         refine_show_layout = QtWidgets.QHBoxLayout()
-#         refine_show_layout.addWidget(refine_button)
-#         refine_show_layout.addWidget(show_tracks_toggle)
-#         controls_layout.addLayout(refine_show_layout)
-#
-#         fn_widget = QtWidgets.QLineEdit(self._output_filename)
-#         fn_widget.setPlaceholderText("Output filename")
-#
-#         def set_fn(value):
-#             self._output_filename = value
-#
-#         fn_widget.textChanged.connect(set_fn)
-#
-#         controls_layout.addWidget(QtWidgets.QLabel("File"))
-#         controls_layout.addWidget(fn_widget)
-#
-#         undo_button = QtWidgets.QPushButton("Undo")
-#         redo_button = QtWidgets.QPushButton("Redo")
-#
-#         def undo():
-#             self._tracks_history.undo()
-#             self._update_tracks()
-#
-#         def redo():
-#             self._tracks_history.redo()
-#             self._update_tracks()
-#
-#         undo_button.clicked.connect(undo)
-#         redo_button.clicked.connect(redo)
-#
-#         undo_redo_layout = QtWidgets.QHBoxLayout()
-#         undo_redo_layout.addWidget(undo_button)
-#         undo_redo_layout.addWidget(redo_button)
-#         controls_layout.addLayout(undo_redo_layout)
-#
-#         load_button = QtWidgets.QPushButton("Load")
-#         save_button = QtWidgets.QPushButton("Save")
-#
-#         load_button.clicked.connect(self._load_from_ui)
-#         save_button.clicked.connect(self._save_from_ui)
-#
-#         load_save_layout = QtWidgets.QHBoxLayout()
-#         load_save_layout.addWidget(load_button)
-#         load_save_layout.addWidget(save_button)
-#         controls_layout.addLayout(load_save_layout)
-#
-#         remove_all_button = QtWidgets.QPushButton("Remove All Tracks")
-#         remove_all_button.setToolTip("Remove all currently detected or loaded tracks.")
-#         remove_all_button.clicked.connect(self._remove_all_tracks)
-#         controls_layout.addWidget(remove_all_button)
-#
-#         self._mode = QtWidgets.QButtonGroup(window)
-#         mode_group = QtWidgets.QGroupBox("Mode")
-#         mode_layout = QtWidgets.QVBoxLayout(mode_group)
-#
-#         for mode in ["Track", "Remove Tracks", "Connect Tracks", "Split Tracks"]:
-#             button = QtWidgets.QRadioButton(mode)
-#             mode_layout.addWidget(button)
-#             self._mode.addButton(button)
-#
-#             if mode == "Track":
-#                 button.setChecked(True)
-#
-#         def select_mode(button):
-#             self._select_state({"value": "mode", "old": "", "new": button.text()})
-#
-#         self._mode.buttonClicked.connect(select_mode)
-#
-#         controls_layout.addWidget(mode_group)
-#         controls_layout.addWidget(self._labels["status"])
-#         controls_layout.addWidget(self._labels["warning"])
-#         controls_layout.addStretch()
-#
-#         main_layout.addLayout(figure_layout, stretch=3)
-#         main_layout.addLayout(controls_layout, stretch=1)
-#
-#         self._qt_app = app
-#         self._qt_window = window
-#         self._qt_canvas = canvas
-#         self._qt_toolbar = toolbar
-#         self._qt_slider_widgets = slider_widgets
-#
-#         window.resize(1400, 800)
-#         window.show()
-#         canvas.draw_idle()
-
     def _select_state(self, value):
         """Select a different state to operate the widget in. Note that the input argument is value
         because it is hooked up to a ToggleButton directly"""
@@ -991,18 +962,18 @@ class KymoWidget:
         self._track_splitter.set_active(False)
 
         if value["new"] == "Track":
-            self._set_label("status", "Drag right mouse button to track an ROI")
+            self.log("Drag right mouse button to track an ROI")
             self._area_selector.set_active(True)
             self._adding = True
         elif value["new"] == "Remove Tracks":
-            self._set_label("status", "Drag right mouse button to remove tracks from an ROI")
+            self.log("Drag right mouse button to remove tracks from an ROI")
             self._area_selector.set_active(True)
             self._adding = False
         elif value["new"] == "Connect Tracks":
-            self._set_label("status", "Drag right mouse button to connect two tracks")
+            self.log("Drag right mouse button to connect two tracks")
             self._track_connector.set_active(True)
         elif value["new"] == "Split Tracks":
-            self._set_label("status", "Click track with right mouse button to split a track")
+            self.log("Click track with right mouse button to split a track")
             self._track_splitter.set_active(True)
 
     def _show(self, use_widgets, use_qt5=False, **kwargs):
@@ -1151,7 +1122,6 @@ class KymoWidgetGreedy(KymoWidget):
                 track_greedy(kymo, channel, **kwargs),
                 minimum_length=min_length,
             )
-
         algorithm = wrapped_track_greedy
         algorithm_parameters = _get_default_parameters(kymo, channel)
 
@@ -1219,7 +1189,7 @@ class KymoWidgetGreedy(KymoWidget):
         threshold_slider = slider_box.children[threshold_slider_index].children[0]
 
         def threshold_slider_callback(change):
-            self._set_label(
+            self.log(
                 "warning",
                 (
                     ""
