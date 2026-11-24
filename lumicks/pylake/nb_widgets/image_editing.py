@@ -4,6 +4,7 @@ import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.widgets import RectangleSelector
 
+from .. import is_qt_backend
 from ..kymo import Kymo
 from ..image_stack import ImageStack
 from ..detail.image import make_image_title
@@ -324,12 +325,19 @@ class KymoEditorWidget:
             calibrated to this tether length.
         """
         import matplotlib.pyplot as plt
+        self.plt = plt
 
         kymo._check_is_sliceable()
-
-        plt.figure()
+        self.fig = plt.figure()
         self._ax = plt.subplot(1, 1, 1, projection=KymoEditorProjection(kymo, channel, kwargs))
         self._tether_length_kbp = tether_length_kbp
+        if is_qt_backend(plt):
+            self.fig.canvas.mpl_connect('key_press_event', self.on_press)
+            manager = plt.get_current_fig_manager()
+            manager.window.showMaximized()
+            manager.window.raise_()
+            manager.window.activateWindow()
+            self.fig.canvas.start_event_loop(0)
 
     @property
     def kymo(self):
@@ -338,3 +346,17 @@ class KymoEditorWidget:
         if self._tether_length_kbp is not None:
             new_kymo = new_kymo.calibrate_to_kbp(self._tether_length_kbp)
         return new_kymo
+
+    def on_press(self, event):
+        if event.key in ['enter', 'return']:
+            self.fig.canvas.stop_event_loop()
+            self.plt.close()
+
+    def wait_for_close(self):
+        """Blocks execution until the figure window is closed."""
+        import time
+        # Check if the figure is still managed by pyplot
+        while self.plt.fignum_exists(self.fig.number):
+            # Flush GUI events so the window remains interactive and registers keypresses
+            self.fig.canvas.flush_events()
+            time.sleep(0.1)

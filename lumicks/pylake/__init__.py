@@ -40,6 +40,28 @@ from .force_calibration.power_spectrum_calibration import (
     calculate_power_spectrum,
 )
 
+def is_qt_backend(plt):
+    backend = plt.get_backend().lower()
+    return "qt" in backend
+
+
+# The pyqtgraph widgets are optional: pylake should still import without Qt / pyqtgraph installed.
+try:
+    from .nb_widgets_pyqtgraph import (
+        run_qt_app,
+        plot_correlated_pyqtgraph,
+        plot_correlated_image_pyqtgraph,
+        KymoWidgetPyQtGraph,
+        ImageEditorWidgetPyQtGraph,
+        KymoEditorWidgetPyQtGraph,
+        FdRangeSelectorPyQtGraph,
+        KymoWidgetGreedyPyQtGraph,
+        FdDistanceRangeSelectorPyQtGraph,
+        SliceRangeSelectorWidgetPyQtGraph,
+    )
+except ImportError:
+    pass
+
 
 def pytest(args=None, plugins=None):
     """Run the tests

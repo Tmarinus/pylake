@@ -12,6 +12,7 @@ from .detail.image import (
     seek_timestamp_next_line,
     first_pixel_sample_indices,
 )
+# from . import is_qt_backend
 from .detail.confocal import ScanAxis, ScanMetaData, ConfocalImage
 from .detail.plotting import get_axes, show_image
 from .detail.timeindex import to_timestamp
@@ -670,7 +671,8 @@ class Kymo(ConfocalImage):
         edges = edges - pixel_width / 2  # pixel centers are defined at the center of a pixel
 
         gs = GridSpec(1, 2, width_ratios=(1, hist_ratio))
-        ax_kymo = plt.subplot(gs[0])
+        ax_kymo = self.ax_kymo = plt.subplot(gs[0])
+
         self.plot(channel=color_channel, axes=ax_kymo, adjustment=adjustment, aspect="auto")
 
         ax_hist = plt.subplot(gs[1])
@@ -678,6 +680,14 @@ class Kymo(ConfocalImage):
         ax_hist.invert_yaxis()
         ax_hist.set_ylim(ax_kymo.get_ylim())
         ax_hist.set_xlabel("counts")
+
+        if is_qt_backend(plt):
+            # self.ax_kymo.canvas.mpl_connect('key_press_event', self.on_press)
+            manager = plt.get_current_fig_manager()
+            manager.window.showMaximized()
+            manager.window.raise_()
+            manager.window.activateWindow()
+            # self.ax_kymo.canvas.start_event_loop(0)
 
     def plot_with_time_histogram(
         self,
