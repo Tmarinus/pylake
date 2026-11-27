@@ -476,6 +476,7 @@ class KymoWidgetPyQtGraph(KymoWidget):
         state["selection"] = self.selection
         if self._source is not None:
             state["source"] = dict(self._source)
+        state["extensions"] = {name: get() for name, (get, _) in self._state_extensions.items()}
         return state
 
     def set_state(self, state):
@@ -511,6 +512,9 @@ class KymoWidgetPyQtGraph(KymoWidget):
         elif "selection" in state:
             self.clear_selection()
         self._sync_filename_fields()
+        for name, value in state.get("extensions", {}).items():
+            if name in self._state_extensions:
+                self._state_extensions[name][1](value)
 
     # -- Files (with dialogs) -----------------------------------------------------------------
 
@@ -851,6 +855,8 @@ class KymoWidgetPyQtGraph(KymoWidget):
         self._current_mode = None
         self._log_panel = None
         self._display_listeners = []  # extension point: called after the display is redrawn
+        # Extension point: {name: (get, set)} for add-ons to store their settings in the state
+        self._state_extensions = getattr(self, "_state_extensions", {})
         self._channel_box_layout = None  # extension point: layout of the Channels box
         # File the state was last saved to / loaded from (Ctrl+S saves there without asking), and
         # where the kymograph came from (set by the kymograph app; stored in the state)
@@ -1402,20 +1408,7 @@ class KymoWidgetPyQtGraph(KymoWidget):
         )
         self._tracking_channel_selector.currentTextChanged.connect(self._tracking_channel_selected)
         channel_layout.addWidget(self._tracking_channel_selector, stretch=1)
-        channel_box_layout.addLayout(
-            row(
-                button(
-                    "Equalize colours",
-                    self.equalize_colors,
-                    "Make all colours roughly equally visible (display only).",
-                ),
-                button(
-                    "Reset contrast",
-                    self.reset_contrast,
-                    "Reset the contrast of the displayed colours (display only).",
-                ),
-            )
-        )
+        # "Equalize colours" and "Reset contrast" are below the histogram panel
         tracking_column.addWidget(channel_box)
 
         tracking_column.addLayout(

@@ -93,7 +93,7 @@ class Mouse:
         self._send(QtCore.QEvent.Type.MouseButtonRelease, pos, button, none, modifiers)
 
 
-def send_wheel(widget, pos, steps):
+def send_wheel(widget, pos, steps, modifiers=QtCore.Qt.KeyboardModifier.NoModifier):
     """Send mouse wheel `steps` (positive = away from the user) at `pos` (widget coordinates).
 
     For a pyqtgraph widget, pass its viewport as `widget`."""
@@ -105,7 +105,7 @@ def send_wheel(widget, pos, steps):
         QtCore.QPoint(0, 0),
         QtCore.QPoint(0, 120 * steps),
         QtCore.Qt.MouseButton.NoButton,
-        QtCore.Qt.KeyboardModifier.NoModifier,
+        modifiers,
         QtCore.Qt.ScrollPhase.NoScrollPhase,
         False,
     )

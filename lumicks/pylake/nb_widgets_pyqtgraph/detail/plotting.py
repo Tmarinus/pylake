@@ -57,6 +57,9 @@ class EditViewBox(pg.ViewBox):
     def _is_edit(self, ev):
         return bool(ev.modifiers() & self.edit_modifier)
 
+    HORIZONTAL_WHEEL_MODIFIER = QtCore.Qt.KeyboardModifier.ShiftModifier
+    WHEEL_SCROLL_FRACTION = 0.1  # of the visible width, per wheel notch
+
     def wheelEvent(self, ev, axis=None):
         """Zoom with the mouse wheel (pyqtgraph default), but stop zooming out at the maximum
         range set with :meth:`setLimits`.
@@ -64,7 +67,19 @@ class EditViewBox(pg.ViewBox):
         pyqtgraph itself clamps the range after scaling around the mouse position, which turns a
         zoom out at the limit into a sideways pan. Here, an axis that is already as large as
         allowed is not scaled at all, and one that is close is scaled exactly to the limit.
+
+        With `HORIZONTAL_WHEEL_MODIFIER` (Shift) held, or for a horizontal wheel / touchpad
+        swipe, the wheel scrolls left and right instead of zooming.
         """
+        horizontal = ev.orientation() == QtCore.Qt.Orientation.Horizontal
+        if axis is None and (horizontal or ev.modifiers() & self.HORIZONTAL_WHEEL_MODIFIER):
+            start, stop = self.viewRange()[0]
+            notches = ev.delta() / 120
+            # Wheel towards the user (or swipe right) scrolls to later times
+            self.translateBy(x=-notches * self.WHEEL_SCROLL_FRACTION * (stop - start))
+            ev.accept()
+            return
+
         if axis in (0, 1):
             mask = [False, False]
             mask[axis] = self.state["mouseEnabled"][axis]
@@ -763,6 +778,7 @@ class PixelPreservingView:
             room = min(margin * pixels, max_margin_pixels) * size
             return bounds[0] - room, bounds[1] + room
 
+        self._x_data = x_data
         self._x_bounds = pad(x_data, columns, self._dx)
         self._y_bounds = pad(y_data, rows, self._dy)
         self._columns = int(round((self._x_bounds[1] - self._x_bounds[0]) / self._dx))
@@ -780,6 +796,11 @@ class PixelPreservingView:
 
         self.scrollbar = QtWidgets.QScrollBar(QtCore.Qt.Orientation.Horizontal)
         self.scrollbar.setToolTip("Scroll through the image")
+        # Hidden when all data is visible, but it keeps its space: plots next to each other (e.g. a
+        # kymograph and its fluocheck) then keep the same height, and so the same y scale
+        policy = self.scrollbar.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.scrollbar.setSizePolicy(policy)
         self.scrollbar.valueChanged.connect(self._scrolled)
 
         self._view_box.sigResized.connect(self.update_limits)
@@ -845,7 +866,11 @@ class PixelPreservingView:
             self.scrollbar.setPageStep(visible)
             self.scrollbar.setSingleStep(max(1, visible // 20))
             self.scrollbar.setValue(position)
-            self.scrollbar.setEnabled(self._columns > visible)
+            tolerance = 0.01 * self._dx
+            all_visible = (
+                start <= self._x_data[0] + tolerance and stop >= self._x_data[1] - tolerance
+            )
+            self.scrollbar.setVisible(not all_visible)
         finally:
             self.scrollbar.blockSignals(False)
 

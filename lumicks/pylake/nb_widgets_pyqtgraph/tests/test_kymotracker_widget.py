@@ -1214,3 +1214,46 @@ def test_track_file_dialogs(kymograph, tmp_path, file_dialogs):
     for b in buttons:
         b.click()
     assert [kind for kind, *_ in file_dialogs.asked[-4:]] == ["open", "save", "open", "save"]
+
+
+def test_shift_wheel_scrolls_sideways(qapp):
+    widget = make_widget(long_kymo(), axis_aspect_ratio=None)
+    widget.window.resize(800, 500)
+    QtTest.QTest.qWait(50)
+    view = widget._view_box
+    viewport = widget._plot_widget.viewport()
+    center = QtCore.QPointF(viewport.width() / 2, viewport.height() / 2)
+    shift = QtCore.Qt.KeyboardModifier.ShiftModifier
+
+    (x0, x1), y_range = view.viewRange()
+    width = x1 - x0
+    # Wheel towards the user: later times, 10% of the view per notch, no zoom
+    send_wheel(viewport, center, -2, shift)
+    (a0, a1), y_after = view.viewRange()
+    assert a0 - x0 == pytest.approx(0.2 * width)
+    assert a1 - a0 == pytest.approx(width)
+    assert y_after == pytest.approx(y_range)
+    # ... and back
+    send_wheel(viewport, center, 2, shift)
+    assert view.viewRange()[0][0] == pytest.approx(x0)
+    # It stops at the start of the kymograph
+    send_wheel(viewport, center, 50, shift)
+    assert view.viewRange()[0][0] == pytest.approx(widget._pixel_view._x_bounds[0])
+
+
+def test_scrollbar_only_when_there_is_something_to_scroll(kymograph, qapp):
+    # The small kymograph fits on screen: no scrollbar
+    small = make_widget(kymograph, axis_aspect_ratio=None)
+    small.window.resize(800, 500)
+    QtTest.QTest.qWait(50)
+    assert small._pixel_view.scrollbar.isHidden()
+    # ... until zoomed in
+    small._view_box.scaleBy((0.5, 1))
+    QtTest.QTest.qWait(50)
+    assert not small._pixel_view.scrollbar.isHidden()
+
+    # A long kymograph doesn't fit
+    long = make_widget(long_kymo(), axis_aspect_ratio=None)
+    long.window.resize(800, 500)
+    QtTest.QTest.qWait(50)
+    assert not long._pixel_view.scrollbar.isHidden()
