@@ -44,6 +44,12 @@ class EditViewBox(pg.ViewBox):
         falsy value the click is handled by pyqtgraph.
     edit_modifier : Qt.KeyboardModifier
         Modifier that needs to be held for edit actions.
+    modifier_drag_callbacks : dict
+        {Qt.KeyboardModifier: callable} for left-drags with another modifier held (e.g. Ctrl).
+        Called like `drag_callback`; checked before `drag_callback`.
+    modifier_click_callbacks : dict
+        {Qt.KeyboardModifier: callable} for left-clicks with another modifier held (e.g. Alt).
+        Called as ``callback(pos)``; when it returns a falsy value the click is handled as usual.
     """
 
     def __init__(self, *args, **kwargs):
@@ -52,7 +58,10 @@ class EditViewBox(pg.ViewBox):
         self.click_callback = None
         self.select_callback = None
         self.edit_modifier = EDIT_MODIFIER
+        self.modifier_drag_callbacks = {}
+        self.modifier_click_callbacks = {}
         self._edit_dragging = False
+        self._drag_handler = None
 
     def _is_edit(self, ev):
         return bool(ev.modifiers() & self.edit_modifier)
@@ -132,37 +141,42 @@ class EditViewBox(pg.ViewBox):
     def mouseDragEvent(self, ev, axis=None):
         if ev.isStart():
             self._edit_start = self.mapSceneToView(ev.buttonDownScenePos())
-            self._edit_dragging = (
-                self.drag_callback is not None
-                and axis is None
-                and ev.button() == QtCore.Qt.MouseButton.LeftButton
-                and self._is_edit(ev)
-                and bool(
-                    self.drag_callback(
-                        "start", self._edit_start, self.mapSceneToView(ev.scenePos())
-                    )
-                )
-            )
+            handler = self._drag_handler_for(ev) if axis is None else None
+            if handler is not None and not handler(
+                "start", self._edit_start, self.mapSceneToView(ev.scenePos())
+            ):
+                handler = None
+            self._drag_handler = handler
+            self._edit_dragging = handler is not None
 
         if not self._edit_dragging:
             return super().mouseDragEvent(ev, axis)
 
+        handler = self._drag_handler
         ev.accept()
         if not ev.isStart():
             # The start is kept in data coordinates, so it stays put when the view scrolls
             pos = self.mapSceneToView(ev.scenePos())
-            self.drag_callback("finish" if ev.isFinish() else "move", self._edit_start, pos)
+            handler("finish" if ev.isFinish() else "move", self._edit_start, pos)
 
         if ev.isFinish():
             self._edit_dragging = False
+            self._drag_handler = None
             self.stop_autoscroll()
         else:
             self.autoscroll(
                 ev.scenePos(),
-                lambda scene_pos: self.drag_callback(
-                    "move", self._edit_start, self.mapSceneToView(scene_pos)
-                ),
+                lambda scene_pos: handler("move", self._edit_start, self.mapSceneToView(scene_pos)),
             )
+
+    def _drag_handler_for(self, ev):
+        """Drag callback for the modifiers held at the start of a left-drag, or None."""
+        if ev.button() != QtCore.Qt.MouseButton.LeftButton:
+            return None
+        for modifier, callback in self.modifier_drag_callbacks.items():
+            if ev.modifiers() & modifier:
+                return callback
+        return self.drag_callback if self._is_edit(ev) else None
 
     def autoscroll(self, scene_pos, on_scroll=None):
         """Scroll while `scene_pos` (the mouse during a drag) is near or past an edge of the plot.
@@ -267,6 +281,11 @@ class EditViewBox(pg.ViewBox):
     def mouseClickEvent(self, ev):
         buttons = {QtCore.Qt.MouseButton.LeftButton: 1, QtCore.Qt.MouseButton.RightButton: 3}
         button = buttons.get(ev.button())
+        if button == 1:
+            for modifier, callback in self.modifier_click_callbacks.items():
+                if ev.modifiers() & modifier and callback(self.mapSceneToView(ev.scenePos())):
+                    ev.accept()
+                    return
         if self.click_callback and button and self._is_edit(ev):
             if self.click_callback(self.mapSceneToView(ev.scenePos()), button):
                 ev.accept()
@@ -423,8 +442,13 @@ class EdgeResizableROI(pg.ROI):
 
     def mouseDragEvent(self, ev):
         if ev.isStart():
-            if ev.modifiers() & self._edit_modifier:
-                ev.ignore()  # Let the view start a new selection
+            passed_on = (
+                self._edit_modifier
+                | QtCore.Qt.KeyboardModifier.ControlModifier
+                | QtCore.Qt.KeyboardModifier.AltModifier
+            )
+            if ev.modifiers() & passed_on:
+                ev.ignore()  # Let the view handle it (e.g. draw a new box, connect tracks)
                 return
             if ev.button() == QtCore.Qt.MouseButton.LeftButton:
                 # Resize when grabbed at the border, otherwise move

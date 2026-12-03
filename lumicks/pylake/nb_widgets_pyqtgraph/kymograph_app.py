@@ -26,6 +26,7 @@ from pyqtgraph.Qt import QtGui, QtCore, QtWidgets
 from .detail.qt import ensure_qt_app
 from .kymotracker_widgets import KymoWidgetGreedyPyQtGraph
 from . import fluocheck as _fluocheck  # fluocheck
+from . import cropping as _cropping  # cropping
 
 
 def _safe_name(text):
@@ -60,12 +61,19 @@ def _ask_kymo(path, names):
     return name if ok else None
 
 
-def open_kymograph(path=None, kymo_name=None, channel="rgb", _equalize=True, **widget_kwargs):
+def open_kymograph(
+    path=None,
+    kymo_name=None,
+    channel="rgb",
+    _equalize=True,
+    crop=None,
+    **widget_kwargs,
+):
     """Load a kymograph and open it in a tracking widget.
 
     `path` is an HDF5 file or a widget state file (.pkl). Missing choices (file, kymograph) are
-    asked for with a dialog. Returns the widget, or None if the user cancelled or the file could
-    not be used.
+    asked for with a dialog. `crop` = (first, end) keeps only those pixel rows (see cropping.py).
+    Returns the widget, or None if the user cancelled or the file could not be used.
     """
     import lumicks.pylake as lk
 
@@ -100,8 +108,12 @@ def open_kymograph(path=None, kymo_name=None, channel="rgb", _equalize=True, **w
     output = path.parent / f"{_safe_name(path.stem)}_{_safe_name(kymo_name)}_tracks.txt"
     widget_kwargs = {"output_filename": str(output), **widget_kwargs}
 
+    full_kymo = kymo = kymos[kymo_name]
+    full_rows = kymo.get_image("red").shape[0]
     try:
-        widget = KymoWidgetGreedyPyQtGraph(kymos[kymo_name], channel, **widget_kwargs)
+        if crop:  # cropping
+            kymo = _cropping.crop_rows(kymo, crop)  # cropping
+        widget = KymoWidgetGreedyPyQtGraph(kymo, channel, **widget_kwargs)
     except Exception as error:
         _error("Could not open kymograph", f"{kymo_name}\n\n{error}")
         return None
@@ -111,16 +123,89 @@ def open_kymograph(path=None, kymo_name=None, channel="rgb", _equalize=True, **w
 
     widget._source_file = file  # keep the HDF5 file open while the widget is in use
     widget._source = {"file": str(path), "kymo": kymo_name}  # stored in saved states
+    if crop:  # cropping
+        widget._source["crop"] = [int(crop[0]), int(crop[1])]  # cropping
     widget.window.setWindowTitle(f"{kymo_name} — {path.name}")
 
     quit_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+Q"), widget.window)
     quit_shortcut.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
     quit_shortcut.activated.connect(QtWidgets.QApplication.quit)
-    _attach_fluocheck(widget, path)  # fluocheck
+    _attach_fluocheck(widget, path, crop)  # fluocheck
+    _attach_crop_controls(widget, path, kymo_name, channel, crop, full_kymo, widget_kwargs)  # cropping
     return widget
 
 
-def _attach_fluocheck(widget, path):  # fluocheck
+def _attach_crop_controls(widget, path, kymo_name, channel, crop, full_kymo, kwargs):  # cropping
+    """Crop / Uncrop / bead detection controls (see cropping.py). Cropping reopens the
+    kymograph."""
+
+    def detect(bead_diameter):
+        # On the full kymograph in microns (pylake's bead detection needs microns); the tracking
+        # channel first, the other colours if that fails
+        colours = [widget._channel] + [c for c in ("green", "red", "blue") if c != widget._channel]
+        return _cropping.detect_bead_rows(full_kymo, bead_diameter, colours)
+
+    widget._crop_controls = _cropping.CropControls(
+        widget,
+        crop,
+        full_kymo.get_image("red").shape[0],
+        on_crop=lambda rows: _recrop(widget, path, kymo_name, channel, crop, rows, kwargs),
+        detect=detect,
+    )
+
+
+def _recrop(widget, path, kymo_name, channel, old_crop, new_crop, kwargs):  # cropping
+    """Replace `widget` by one showing rows `new_crop` (None: all rows) of the same kymograph,
+    with the same settings. Tracks are moved along; tracks outside the new rows are removed (after
+    asking). Returns the new widget, or None if cancelled."""
+    state = widget.get_state()
+    old_threshold = widget.parameters["pixel_threshold"]
+    rows = (new_crop[1] - new_crop[0]) if new_crop else widget._crop_controls._full_rows
+    shift = (old_crop[0] if old_crop else 0) - (new_crop[0] if new_crop else 0)
+    n_tracks = len(state.get("tracks", []))
+    removed = _cropping.shift_tracks_in_state(state, shift, rows)
+    if removed:
+        answer = QtWidgets.QMessageBox.question(
+            widget.window,
+            "Remove tracks?",
+            f"{removed} of {n_tracks} tracks lie (partly) outside the new region and will be "
+            f"removed. Continue?",
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return None
+
+    # The view of the position axis, the selection box and the contrast (scaled to the data,
+    # which changes with the crop) start fresh; the rest is kept
+    for key in ("ylim", "contrast"):
+        state.pop(key, None)
+    state["selection"] = None
+    for extension in state.get("extensions", {}).values():
+        if isinstance(extension, dict):
+            extension.pop("contrast", None)
+    # Min intensity is recalculated from the new data (pylake's default: the 98th percentile of
+    # the photon counts), instead of keeping a value that was based on e.g. the bright beads
+    state.get("algorithm_parameters", {}).pop("pixel_threshold", None)
+
+    new = open_kymograph(path, kymo_name, channel, crop=new_crop, **kwargs)
+    if new is None:
+        return None
+    new.window.setGeometry(widget.window.geometry())
+    new._run_callback(lambda: new.set_state(state))
+    new._state_saved_to = widget._state_saved_to
+    kept = len(state["tracks"])
+    new.log(
+        "status",
+        (f"Cropped to rows {new_crop[0]}–{new_crop[1] - 1}" if new_crop else "Uncropped")
+        + (f"; kept {kept} track(s)" if n_tracks else "")
+        + (f", removed {removed}" if removed else "")
+        + f". Min intensity recalculated: {old_threshold:g} -> "
+        + f"{new.parameters['pixel_threshold']:g}.",
+    )
+    widget.close()
+    return new
+
+
+def _attach_fluocheck(widget, path, crop=None):  # fluocheck
     """Offer the fluocheck recorded before this kymograph, if there is one (see fluocheck.py)."""
     import lumicks.pylake as lk
 
@@ -133,6 +218,11 @@ def _attach_fluocheck(widget, path):  # fluocheck
     except Exception as error:
         widget.log("status", f"Found fluocheck {fluocheck_path.name}, but could not open it: {error}")
         return None
+    if crop:  # cropping: the same rows as the kymograph
+        try:
+            kymo = _cropping.crop_rows(kymo, crop)
+        except Exception as error:
+            widget.log("status", f"Could not crop the fluocheck: {error}")
     panel = _fluocheck.attach_fluocheck(widget, kymo, fluocheck_path)
     panel.file = file  # keep the HDF5 file open while the widget is in use
     widget.log("status", f"Fluocheck available: {fluocheck_path.name}")
@@ -161,7 +251,14 @@ def _open_state(state_path, channel="rgb", **widget_kwargs):
     if not h5_path.exists() and (state_path.parent / h5_path.name).exists():
         h5_path = state_path.parent / h5_path.name
 
-    widget = open_kymograph(h5_path, source["kymo"], channel, _equalize=False, **widget_kwargs)
+    widget = open_kymograph(
+        h5_path,
+        source["kymo"],
+        channel,
+        _equalize=False,
+        crop=source.get("crop"),
+        **widget_kwargs,
+    )
     if widget is None:
         return None
     widget._set_state_filename(state_path)

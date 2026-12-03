@@ -1247,7 +1247,7 @@ def _get_default_parameters(kymo, channel):
             "Minimum photon counts",
             "Set the pixel intensity threshold.",
             "float",
-            max(1.0, int(np.percentile(data.flatten(), 98))),
+            max(1.0, int(np.percentile(data.flatten(), 95))),
             *(1.0, max(2.0, np.max(data))),
             True,
             r"Minimum intensity defines the minimum signal required in a single pixel for it to be "
@@ -1304,7 +1304,7 @@ def _get_default_parameters(kymo, channel):
             "Expected spot size",
             "How big a particle needs to appear to be tracked as a single molecule.",
             "float",
-            4 * position_scale,
+            10 * position_scale,
             *(3.0 * position_scale, 15.0 * position_scale),
             True,
             r"Expected spot size defines how big a bound particle needs to appear as on the "

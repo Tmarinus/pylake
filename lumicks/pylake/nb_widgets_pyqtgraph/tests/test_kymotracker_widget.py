@@ -1257,3 +1257,87 @@ def test_scrollbar_only_when_there_is_something_to_scroll(kymograph, qapp):
     long.window.resize(800, 500)
     QtTest.QTest.qWait(50)
     assert not long._pixel_view.scrollbar.isHidden()
+
+
+CTRL = QtCore.Qt.KeyboardModifier.ControlModifier
+ALT = QtCore.Qt.KeyboardModifier.AltModifier
+
+
+def test_box_keys_in_any_mode(kymograph, mouse):
+    """Enter tracks in the box, Delete removes the tracks completely inside it, Esc removes it."""
+    widget = make_widget(kymograph, axis_aspect_ratio=None)
+    widget.set_parameter("pixel_threshold", 4)
+    in_um, in_s = calibrate_to_kymo(kymograph)
+    m = mouse(widget._plot_widget)
+    widget.mode = "Remove Tracks"  # Enter still tracks
+
+    def press(key):
+        widget._plot_widget.setFocus()
+        QtTest.QTest.keyClick(widget._plot_widget, key)
+        QtTest.QTest.qWait(10)
+
+    m.drag((in_s(4.5), in_um(4.5)), (in_s(25.5), in_um(16.5)), modifiers=SHIFT)
+    assert widget.selection is not None
+    press(QtCore.Qt.Key.Key_Return)
+    assert widget.selection is None
+    tracked = len(widget.tracks)
+    assert tracked > 0
+
+    # Delete only removes the tracks that are completely inside the box
+    rows = [np.mean(track.position) for track in widget.tracks]
+    m.drag((in_s(4.5), in_um(7.5)), (in_s(25.5), in_um(8.5)), modifiers=SHIFT)  # around row 8
+    press(QtCore.Qt.Key.Key_Delete)
+    assert len(widget.tracks) == tracked - sum(1 for row in rows if abs(row - in_um(8)) < in_um(0.5))
+    assert widget.selection is None
+
+    m.drag((in_s(4.5), in_um(4.5)), (in_s(25.5), in_um(16.5)), modifiers=SHIFT)
+    remaining = len(widget.tracks)
+    press(QtCore.Qt.Key.Key_Escape)
+    assert widget.selection is None
+    assert len(widget.tracks) == remaining
+
+
+def test_ctrl_drag_connects_from_active_track(kymograph, mouse):
+    widget = make_widget(kymograph, axis_aspect_ratio=None)
+    in_um, in_s = calibrate_to_kymo(kymograph)
+    m = mouse(widget._plot_widget)
+    widget.mode = "Track"  # works in any mode
+
+    # Without an active track, the drag has to start on a track
+    widget.tracks = make_tracks(kymograph, ([1, 2, 3], [1, 1, 1]), ([6, 7, 8], [3, 3, 3]))
+    m.drag((in_s(4), in_um(9)), (in_s(6), in_um(3)), modifiers=CTRL)
+    assert len(widget.tracks) == 2
+
+    # With an active track, the connection starts at its nearest point, wherever the drag starts
+    widget.select_track(0)
+    m.drag((in_s(4), in_um(9)), (in_s(6), in_um(3)), modifiers=CTRL)
+    assert len(widget.tracks) == 1
+    np.testing.assert_allclose(widget.tracks[0].time_idx, [1, 2, 3, 6, 7, 8])
+    np.testing.assert_allclose(widget.tracks[0].coordinate_idx, [1, 1, 1, 3, 3, 3])
+    assert widget.active_track is widget.tracks[0]  # the connected track stays active
+
+    widget.undo()
+    assert len(widget.tracks) == 2
+
+
+def test_alt_click_splits_active_track(kymograph, mouse):
+    widget = make_widget(kymograph, axis_aspect_ratio=None)
+    in_um, in_s = calibrate_to_kymo(kymograph)
+    m = mouse(widget._plot_widget)
+    widget.mode = "Track"  # works in any mode
+    widget.tracks = make_tracks(
+        kymograph, ([0, 1, 2, 3, 6, 7, 8, 9, 10], [1] * 9), ([0, 1, 2, 3, 4, 5], [10] * 6)
+    )
+
+    # Nothing happens without an active track
+    m.click((in_s(3), in_um(1)), modifiers=ALT)
+    assert len(widget.tracks) == 2
+
+    widget.select_track(0)
+    # ... or when clicking another track
+    m.click((in_s(2), in_um(10)), modifiers=ALT)
+    assert len(widget.tracks) == 2
+
+    m.click((in_s(3), in_um(1)), modifiers=ALT)
+    assert len(widget.tracks) == 3
+    assert sorted(len(track) for track in widget.tracks) == [4, 5, 6]

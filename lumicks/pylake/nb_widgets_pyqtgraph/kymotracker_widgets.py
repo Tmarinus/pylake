@@ -198,15 +198,23 @@ class _RectangleTool(_Tool):
 
 
 class _TrackConnector(_Tool):
-    def __init__(self, widget):
+    """Connect two tracks by dragging from a point of one to a point of the other.
+
+    With `from_active_track`, the drag starts at the point of the active track nearest to the
+    mouse (wherever the mouse is), if a track is active.
+    """
+
+    def __init__(self, widget, from_active_track=False):
         super().__init__()
         self._widget = widget
+        self._from_active_track = from_active_track
         self._clicked_track_info = None
         self._line = None
 
     def press(self, x, y):
         self._clicked_track_info = None
-        hit = self._widget._nearest_node(x, y)
+        active = self._widget.active_track if self._from_active_track else None
+        hit = self._widget._nearest_node(x, y, track=active, cutoff=active is None)
         if hit is None:
             return False
 
@@ -261,10 +269,14 @@ class _TrackSplitter(_Tool):
         super().__init__()
         self._widget = widget
 
-    def click(self, x, y):
+    def click(self, x, y, track=None):
+        """Split the track nearest to (x, y) there; with `track`, only if (x, y) is on that
+        track. Returns True when the click was handled."""
         widget = self._widget
-        hit = widget._nearest_node(x, y)
+        hit = widget._nearest_node(x, y, track=track)
         if hit is None:
+            if track is not None:
+                widget.log("Alt + click on the active track to split it there")
             return True
 
         track_index, node_index, seconds, _ = hit
@@ -324,15 +336,25 @@ class KymoWidgetPyQtGraph(KymoWidget):
         Draw a box (track / remove mode) or connect two tracks (connect mode).
     drag the box border / inside
         Resize / move the box.
-    enter, double-click the box, "Apply box"
-        Track or remove tracks inside the box. Esc or "Cancel box" removes the box.
+    enter
+        Track inside the box, in any mode.
     delete
-        Remove the tracks inside the box, in any mode.
+        Remove the tracks completely inside the box, in any mode.
+    esc, "Cancel box"
+        Remove the box.
+    double-click the box, "Apply box"
+        Track or remove tracks inside the box, depending on the mode.
     left-click a track
         Make it the active track (:attr:`active_track`). Name it in the controls or with
         :meth:`name_track`; named tracks are available as :attr:`named_tracks`.
     shift + left-click
         Split a track (in split mode).
+    ctrl + left-drag
+        Connect the active track to the track where the mouse is released, in any mode. The
+        connection starts at the point of the active track nearest to where the drag starts
+        (without an active track: the track where the drag starts).
+    alt + left-click on the active track
+        Split the active track there, in any mode.
     histogram panel
         Adjust the contrast. This is display only: tracking always uses the raw photon counts.
         The red line marks the current minimum intensity (`pixel_threshold`).
@@ -625,6 +647,20 @@ class KymoWidgetPyQtGraph(KymoWidget):
         self._area_selector.clear()
         self._track_rectangle(*rect)
 
+    def track_in_selection(self):
+        """Track inside the selection box, in any mode (shortcut: Enter)."""
+        rect = self.selection
+        if rect is None:
+            self.log("Draw a box first (Shift + left-drag)")
+            return
+
+        self._area_selector.clear()
+        adding, self._adding = self._adding, True
+        try:
+            self._track_rectangle(*rect)
+        finally:
+            self._adding = adding
+
     def remove_in_selection(self):
         """Remove the tracks inside the selection box, in any mode (shortcut: Delete).
 
@@ -858,6 +894,7 @@ class KymoWidgetPyQtGraph(KymoWidget):
         # Extension point: {name: (get, set)} for add-ons to store their settings in the state
         self._state_extensions = getattr(self, "_state_extensions", {})
         self._channel_box_layout = None  # extension point: layout of the Channels box
+        self._controls_layout = None  # extension point: row of control columns (add a column)
         # File the state was last saved to / loaded from (Ctrl+S saves there without asking), and
         # where the kymograph came from (set by the kymograph app; stored in the state)
         self._state_saved_to = getattr(self, "_state_saved_to", None)
@@ -945,12 +982,18 @@ class KymoWidgetPyQtGraph(KymoWidget):
         self._view_box.drag_callback = self._on_edit_drag
         self._view_box.click_callback = self._on_edit_click
         self._view_box.select_callback = self._on_select_click
+        # In any mode: Ctrl + drag connects (from the active track), Alt + click splits the active
+        # track
+        self._quick_connector = _TrackConnector(self, from_active_track=True)
+        modifiers = QtCore.Qt.KeyboardModifier
+        self._view_box.modifier_drag_callbacks[modifiers.ControlModifier] = self._on_connect_drag
+        self._view_box.modifier_click_callbacks[modifiers.AltModifier] = self._on_split_click
 
         # Enter applies the selection box, Delete removes the tracks in it, Esc removes the box. These only act while the plot area has
         # focus, so Enter still works in the text and number fields of the controls.
         self._plot_widget.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         for keys, callback in (
-            (("Return", "Enter"), self.apply_selection),
+            (("Return", "Enter"), self.track_in_selection),
             (("Delete",), self.remove_in_selection),
             (("Escape",), self.clear_selection),
             (("Ctrl+Q",), self.close),
@@ -1221,9 +1264,33 @@ class KymoWidgetPyQtGraph(KymoWidget):
         self._plot_widget.setFocus()
         action = "remove tracks in it" if self._current_mode == "Remove Tracks" else "track"
         self.log(
-            f"Drag the box border to resize it. Press Enter or double-click the box to {action}, "
-            f"Delete to remove the tracks inside it; Esc cancels."
+            f"Enter: track in the box. Delete: remove the tracks completely inside it. Esc: "
+            f"remove the box. (Double-click the box to {action}; drag its border to resize it.)"
         )
+
+    def _on_connect_drag(self, stage, start, pos):
+        """Ctrl + drag: connect the active track (or the track where the drag starts) to the
+        track where the mouse is released."""
+        connector = self._quick_connector
+        if stage == "start":
+            if not connector.press(start.x(), start.y()):
+                self.log("Ctrl + drag from a track (or with a track selected) to another track")
+                return False
+            connector.drag(pos.x(), pos.y())
+            return True
+        if stage == "move":
+            connector.drag(pos.x(), pos.y())
+        else:
+            connector.release(pos.x(), pos.y())
+        return True
+
+    def _on_split_click(self, pos):
+        """Alt + click: split the active track where it was clicked (if the click is on it)."""
+        track = self.active_track
+        if track is None:
+            self.log("Select a track first (click it), then Alt + click on it to split it")
+            return True
+        return self._track_splitter.click(pos.x(), pos.y(), track=track)
 
     def _on_edit_click(self, pos, button):
         if button != 1:
@@ -1239,9 +1306,12 @@ class KymoWidgetPyQtGraph(KymoWidget):
 
         self._track_kymo(Point(*p1), Point(*p2))
 
-    def _nearest_node(self, x, y):
+    def _nearest_node(self, x, y, track=None, cutoff=True):
         """Return [track index, node index, seconds, position] of the nearest track node, or None
-        if there is no node within the cutoff radius."""
+        if there is no node within the cutoff radius.
+
+        With `track`, only that track is considered; with `cutoff=False`, its nearest node is
+        returned however far away it is."""
         if len(self.tracks) == 0:
             return None
 
@@ -1249,20 +1319,26 @@ class KymoWidgetPyQtGraph(KymoWidget):
             [
                 np.vstack(
                     (
-                        np.full(len(track), j),  # track index
-                        np.arange(len(track)),  # node index within track
-                        track.seconds,  # x-coordinate
-                        track.position,  # y-coordinate
+                        np.full(len(candidate), j),  # track index
+                        np.arange(len(candidate)),  # node index within track
+                        candidate.seconds,  # x-coordinate
+                        candidate.position,  # y-coordinate
                     )
                 )
-                for j, track in enumerate(self.tracks)
+                for j, candidate in enumerate(self.tracks)
             ]
         ).T
+        if track is not None:
+            index = self._index_of(track)
+            if index is None:
+                return None
+            nodes = nodes[nodes[:, 0] == index]
 
         ref_position = np.array([x, y])
         squared_dist = np.sum(((ref_position - nodes[:, -2:]) / self._get_scale()) ** 2, 1)
         idx = np.argmin(squared_dist)
-        return nodes[idx] if np.sqrt(squared_dist[idx]) < self._cutoff_radius else None
+        within = np.sqrt(squared_dist[idx]) < self._cutoff_radius
+        return nodes[idx] if within or not cutoff else None
 
     def _connect_drag_callback(self):
         """Panning is handled by pyqtgraph."""
@@ -1361,6 +1437,7 @@ class KymoWidgetPyQtGraph(KymoWidget):
         # Controls sit below the kymograph in columns, leaving the full width for the image.
         layout = compact(QtWidgets.QHBoxLayout(controls))
         layout.setSpacing(8)
+        self._controls_layout = layout
         tracking_column, parameter_column, edit_column, file_column = (
             QtWidgets.QVBoxLayout() for _ in range(4)
         )
@@ -1450,7 +1527,10 @@ class KymoWidgetPyQtGraph(KymoWidget):
 
         show_tracks.toggled.connect(set_show_tracks)
         tracking_column.addLayout(row(button("Refine Tracks", self._refine), show_tracks))
-        tracking_column.addLayout(row(button("Undo", self.undo), button("Redo", self.redo)))
+        undo_btn, redo_btn = button("Undo", self.undo), button("Redo", self.redo)
+        undo_btn.setShortcut("ctrl+z")
+        redo_btn.setShortcut("ctrl+shift+z")
+        tracking_column.addLayout(row(undo_btn, redo_btn))
         tracking_column.addStretch()
 
         active_box = QtWidgets.QGroupBox("Active track")
@@ -1698,15 +1778,25 @@ class KymoWidgetGreedyPyQtGraph(KymoWidgetPyQtGraph, KymoWidgetGreedy):
         Draw a box (track / remove mode) or connect two tracks (connect mode).
     drag the box border / inside
         Resize / move the box.
-    enter, double-click the box, "Apply box"
-        Track or remove tracks inside the box. Esc or "Cancel box" removes the box.
+    enter
+        Track inside the box, in any mode.
     delete
-        Remove the tracks inside the box, in any mode.
+        Remove the tracks completely inside the box, in any mode.
+    esc, "Cancel box"
+        Remove the box.
+    double-click the box, "Apply box"
+        Track or remove tracks inside the box, depending on the mode.
     left-click a track
         Make it the active track (:attr:`active_track`). Name it in the controls or with
         :meth:`name_track`; named tracks are available as :attr:`named_tracks`.
     shift + left-click
         Split a track (in split mode).
+    ctrl + left-drag
+        Connect the active track to the track where the mouse is released, in any mode. The
+        connection starts at the point of the active track nearest to where the drag starts
+        (without an active track: the track where the drag starts).
+    alt + left-click on the active track
+        Split the active track there, in any mode.
     histogram panel
         Adjust the contrast. This is display only: tracking always uses the raw photon counts.
         The red line marks the current minimum intensity (`pixel_threshold`).
